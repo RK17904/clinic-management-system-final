@@ -36,13 +36,6 @@ interface Appointment {
   doctorName?: string;
 }
 
-// Roster Interface
-interface RosterEntry {
-  date: string;
-  status: string;
-  shiftStatus?: string;
-}
-
 interface MedicalRecord {
   id: number;
   diagnosis: string;
@@ -125,6 +118,9 @@ const PatientDashboard = () => {
   const [allAppointments, setAllAppointments] = useState<Appointment[]>([]);
   const [myRecords, setMyRecords] = useState<MedicalRecord[]>([]);
 
+  // Clock State
+  const [currentTime, setCurrentTime] = useState(new Date());
+
   // Place this at the very top inside your function
   const [visibleCount, setVisibleCount] = useState(5);
 
@@ -143,9 +139,6 @@ const PatientDashboard = () => {
     notes: ''
   });
 
-  // Roster State
-  const [doctorRoster, setDoctorRoster] = useState<RosterEntry[]>([]);
-
   // Filtering State
   const [filterSpecialty, setFilterSpecialty] = useState<string>('');
 
@@ -162,6 +155,14 @@ const PatientDashboard = () => {
       return () => clearTimeout(timer);
     }
   }, [feedback]);
+
+  // Clock Timer
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setCurrentTime(new Date());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, []);
 
   // Get Today's Date String (Local Time) to prevent timezone bugs
   const getTodayString = () => {
@@ -231,53 +232,6 @@ const PatientDashboard = () => {
     fetchData();
   }, [navigate]);
 
-  // Fetch Doctor Roster when doctor is selected
-  useEffect(() => {
-    if (newBooking.doctorId) {
-      const fetchRoster = async () => {
-        try {
-          const res = await api.get(`/rosters/doctor/${newBooking.doctorId}`);
-          setDoctorRoster(res.data);
-        } catch (error) {
-          console.error("Error fetching roster:", error);
-          setDoctorRoster([]); // Reset if error
-        }
-      };
-      fetchRoster();
-    } else {
-      setDoctorRoster([]);
-    }
-  }, [newBooking.doctorId]);
-
-  // Helper: Is Slot Available by Roster?
-  const isSlotAvailableByRoster = (timeSlot: string) => {
-    if (!newBooking.date || doctorRoster.length === 0) return true; // Default to open if no roster (or handle strict)
-
-    // Find roster entry for the selected date
-    const entry = doctorRoster.find(r => r.date === newBooking.date);
-
-    if (!entry) return false; // If no roster entry for this date, assume NOT available (Doctor didn't set availability)
-
-    // Check Status
-    if (entry.status === 'OFF' || entry.shiftStatus === 'Off') return false;
-
-    // Check Time Ranges based on Shift
-    const hour = parseInt(timeSlot.split(':')[0]);
-
-    if (entry.shiftStatus === 'Morning') {
-      // Morning: 09:00 - 13:00 (1:00 PM)
-      return hour >= 9 && hour < 13;
-    } else if (entry.shiftStatus === 'Evening') {
-      // Evening: 13:00 (1 PM) - 17:00 (5 PM)
-      return hour >= 13 && hour < 17;
-    } else if (entry.shiftStatus === 'Full Duty') {
-      // Full: 09:00 - 17:00
-      return hour >= 9 && hour < 17;
-    }
-
-    return false;
-  };
-
   // Check if a specific slot is booked
   const isSlotBooked = (timeSlot: string) => {
     if (!newBooking.doctorId || !newBooking.date) return false;
@@ -287,7 +241,10 @@ const PatientDashboard = () => {
       const isDateMatch = app.date === newBooking.date;
       const dbTime = app.time.substring(0, 5); // "09:00:00" -> "09:00"
       const isTimeMatch = dbTime === timeSlot;
-      const isStatusActive = app.status !== 'Cancelled' && app.status !== 'Rejected';
+
+      // Case insensitive check
+      const status = app.status.toUpperCase();
+      const isStatusActive = status !== 'CANCELLED' && status !== 'REJECTED';
 
       return isDoctorMatch && isDateMatch && isTimeMatch && isStatusActive;
     });
@@ -297,14 +254,16 @@ const PatientDashboard = () => {
 
   // Upcoming = Future Date (or Today) AND Active Status (Not Cancelled/Completed)
   const upcomingAppointments = myAppointments.filter(appt => {
-    const isInactive = ['Cancelled', 'Rejected', 'REJECTED', 'COMPLETED'].includes(appt.status);
+    const status = appt.status.toUpperCase();
+    const isInactive = ['CANCELLED', 'REJECTED', 'COMPLETED'].includes(status);
     const isFuture = appt.date >= today;
     return !isInactive && isFuture;
   });
 
   // History = Past Date OR Inactive Status
   const historyAppointments = myAppointments.filter(appt => {
-    const isInactive = ['Cancelled', 'Rejected', 'REJECTED', 'COMPLETED'].includes(appt.status);
+    const status = appt.status.toUpperCase();
+    const isInactive = ['CANCELLED', 'REJECTED', 'COMPLETED'].includes(status);
     const isPast = appt.date < today;
     return isInactive || isPast;
   });
@@ -352,40 +311,28 @@ const PatientDashboard = () => {
 
   // Handle Booking
   const handleBookAppointment = async () => {
-    // 1. Basic Form Validation
-    if (!newBooking.doctorId || !newBooking.date || !newBooking.time) {
+    if (!patient || !newBooking.doctorId || !newBooking.date || !newBooking.time) {
       setFeedback({ message: "Please select a doctor, date and time!", type: 'error' });
       return;
     }
 
-    // 2. Critical Safety Check: Patient ID
-    if (!patient || !patient.id) {
-      alert("Critical Error: Patient ID is missing. Please log in again.");
-      return;
-    }
-
     try {
-      // 3. Strict Payload Construction (Backend Expects Map<String, String>)
-      const selectedSlot = newBooking.time; // "HH:mm"
-      const timeWithSeconds = selectedSlot.substring(0, 5) + ":00";
-      const appointmentDateTime = `${newBooking.date}T${timeWithSeconds}`;
+      // Create the combined LocalDateTime string (Format: YYYY-MM-DDTHH:mm:ss)
+      const combinedAppointmentTime = `${newBooking.date}T${newBooking.time}:00`;
 
-      // Backend Controller expects Map<String, String> -> ALL values must be strings
-      const flatPayload = {
+      const payload = {
         patientId: patient.id.toString(),
         doctorId: newBooking.doctorId.toString(),
         date: newBooking.date,
-        time: timeWithSeconds, // "HH:mm:ss" for LocalTime.parse
-        appointmentTime: appointmentDateTime, // "YYYY-MM-DDTHH:mm:ss" for LocalDateTime.parse
-        status: "Scheduled",
-        notes: newBooking.notes || ""
+        time: newBooking.time + ":00",
+        appointmentTime: combinedAppointmentTime,
+        notes: newBooking.notes,
+        status: "PENDING" // Changed to uppercase for consistency
       };
 
-      // 4. Reveal Hidden Payload (JSON Debugging)
-      console.log("🚀 SENDING FLAT PAYLOAD:", JSON.stringify(flatPayload, null, 2));
+      console.log("Sending Payload:", payload);
 
-      // 5. Send Request
-      await api.post('/appointments', flatPayload);
+      await api.post('/appointments', payload);
 
       // Success Feedback
       setFeedback({ message: "Appointment Request Sent Successfully!", type: 'success' });
@@ -400,15 +347,12 @@ const PatientDashboard = () => {
       setMyAppointments(patientAppointments);
 
     } catch (error: any) {
-      // 6. Fix "Undefined" Alert (Better Error Handling)
-      console.error("🔥 FULL ERROR OBJECT:", error);
-      const errorMessage = error.response?.data?.message
-        || error.response?.data
-        || error.message
-        || "An unknown error occurred";
+      console.error(error);
+      const errorMsg = error.response && error.response.data
+        ? (typeof error.response.data === 'string' ? error.response.data : error.response.data.message)
+        : "Booking Failed! Please try again.";
 
-      alert(`Booking Failed: ${errorMessage}`);
-      setFeedback({ message: "Booking Failed: " + errorMessage, type: 'error' });
+      setFeedback({ message: "Booking Failed: " + errorMsg, type: 'error' });
     }
   };
 
@@ -419,7 +363,7 @@ const PatientDashboard = () => {
     const s = status.toUpperCase();
     if (s === 'PENDING') return { bg: '#FFF3CD', color: '#856404' };
     if (s === 'APPROVED' || s === 'CONFIRMED' || s === 'SCHEDULED' || s === 'COMPLETED') return { bg: '#D1E7DD', color: '#0F5132' };
-    return { bg: '#F8D7DA', color: '#721C24' }; // Rejected/Cancelled
+    return { bg: '#F8D7DA', color: '#721C24' }; // Rejected
   };
 
   // Calendar render helpers
@@ -482,12 +426,17 @@ const PatientDashboard = () => {
         padding: '20px'
       }}>
         <header className="dashboard-header">
-          {/* Enhanced Header with Date */}
+          {/* Enhanced Header with Date & Time */}
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <h1>Welcome, {patient.firstName} {patient.lastName} 👋</h1>
-            <p style={{ color: '#666', fontSize: '0.9rem', margin: 0 }}>
-              {new Date().toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}
-            </p>
+            <div style={{ textAlign: 'right' }}>
+              <p style={{ color: '#666', fontSize: '0.9rem', margin: 0, fontWeight: '600' }}>
+                {currentTime.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}
+              </p>
+              <p style={{ color: '#063ca8', fontSize: '1.2rem', margin: '5px 0 0 0', fontWeight: 'bold' }}>
+                {currentTime.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+              </p>
+            </div>
           </div>
         </header>
 
@@ -734,52 +683,26 @@ const PatientDashboard = () => {
                               <label className="form-label-bold">Available Time Slots</label>
                               <div className="time-slot-grid">
                                 {timeSlots.map(slot => {
-                                  // 1. Check Roster Availability
-                                  const isRosterAvailable = isSlotAvailableByRoster(slot);
-
-                                  // 2. Check Existing Bookings
                                   const booked = isSlotBooked(slot);
-
                                   const isSelected = newBooking.time === slot;
-
                                   let slotClass = "time-slot-btn";
-                                  let disabled = false;
-                                  let title = "Available";
-
-                                  if (!isRosterAvailable) {
-                                    slotClass += " disabled-roster"; // Add CSS for this
-                                    disabled = true;
-                                    title = "Doctor is not available at this time";
-                                  } else if (booked) {
-                                    slotClass += " booked";
-                                    disabled = true;
-                                    title = "Already Booked";
-                                  } else if (isSelected) {
-                                    slotClass += " selected";
-                                  } else {
-                                    slotClass += " available";
-                                  }
+                                  if (booked) slotClass += " booked";
+                                  else if (isSelected) slotClass += " selected";
+                                  else slotClass += " available";
 
                                   return (
                                     <button
                                       key={slot}
                                       type="button"
-                                      disabled={disabled}
-                                      onClick={() => !disabled && setNewBooking({ ...newBooking, time: slot })}
+                                      disabled={booked}
+                                      onClick={() => setNewBooking({ ...newBooking, time: slot })}
                                       className={slotClass}
-                                      title={title}
-                                      style={!isRosterAvailable ? { opacity: 0.5, cursor: 'not-allowed', backgroundColor: '#e9ecef', color: '#6c757d' } : {}}
+                                      title={booked ? "Already Booked" : "Available"}
                                     >
                                       {slot}
                                     </button>
                                   )
                                 })}
-                                {/* Warning if no slots available */}
-                                {timeSlots.every(slot => !isSlotAvailableByRoster(slot)) && (
-                                  <div style={{ gridColumn: '1 / -1', color: '#dc3545', marginTop: '10px', fontSize: '0.9rem' }}>
-                                    ⚠️ Doctor is not available on this date. Please select another date.
-                                  </div>
-                                )}
                               </div>
                             </div>
                           )}
